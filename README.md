@@ -1,8 +1,8 @@
 # A-Frame VR Kit
 
-Author: **projapa** · Version: **0.3.5**
+Author: **projapa** · Version: **0.4.0**
 
-v0.3.5をGitHubとjsDelivrで公開しています。公開済みのv0.3.4・v0.3.3・v0.3.2・v0.3.1・v0.3.0・v0.2.0も引き続き使えます。授業では下記のバージョン固定URLを使ってください。
+v0.4.0をGitHubとjsDelivrで公開しています。vr-sharedの共有機能をvr-kit.jsへ統合しました。授業では下記のバージョン固定URLを使ってください。公開済みv0.3.5以前のタグは変更していません。
 
 A-FrameでGLBアバターの操作・視点・アニメーション・距離判定・すり抜け防止を扱うJavaScriptライブラリです。必要な段階で共有空間への接続を追加できます。A-Frame Gesture Handsとは独立しています。
 
@@ -11,12 +11,12 @@ A-FrameでGLBアバターの操作・視点・アニメーション・距離判�
 ```text
 aframe-vr-kit/
 ├── vr-kit.js
-├── vr-shared.js
+├── vr-shared.js  （旧HTML用の互換ファイル）
 └── README.md
 ```
 
-- `vr-kit.js`：一人での操作・アニメーション・距離判定。
-- `vr-shared.js`：共有するときに追加するブラウザ用ライブラリ。
+- `vr-kit.js`：一人での操作・アニメーション・距離判定と、共有空間への接続。
+- `vr-shared.js`：旧HTML用の互換ファイル。新規HTMLでは読み込み不要。
 
 デモHTML・GLB・画像・A-Frame本体・サーバー・テスト・作業ログは同梱しません。以下のコードはREADME内の使用例です。授業ではバージョンを固定して読み込んでください。
 
@@ -25,19 +25,19 @@ aframe-vr-kit/
 A-Frameを先に読み込み、その後にvr-kit.jsを読み込みます。
 
 ```html
-<script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
-<script src="https://cdn.jsdelivr.net/gh/projapayuri/aframe-vr-kit@v0.3.5/vr-kit.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/aframe@1.6.0/dist/aframe-master.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/projapayuri/aframe-vr-kit@v0.4.0/vr-kit.js"></script>
 ```
 
-一人で使う場合は`vr-kit.js`だけで動きます。共有するときは、下記「共有空間への接続」の順序で`vr-shared.js`も読み込みます。
+一人でも共有でも、ブラウザ用ライブラリは`vr-kit.js`の1本です。一人用ではSocket.IOなしで動きます。共有する場合だけSocket.IOクライアントを読み込み、`vrConnect(avatar)`を呼びます。呼び出すまで共有用の通信やモデル一覧の取得は行いません。
 
 ## 読み込みと最小構成
 
 A-Frame 1.6.0を先に読み込みます。以下は、ライブラリをCDNから読み込み、自分で用意した`robot.glb`をHTMLと同じフォルダへ置く例です。アニメーション名とscaleは使用するGLBに合わせて変更してください。HTMLはLive ServerまたはNode.jsサーバーから開きます。
 
 ```html
-<script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
-<script src="https://cdn.jsdelivr.net/gh/projapayuri/aframe-vr-kit@v0.3.5/vr-kit.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/aframe@1.6.0/dist/aframe-master.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/projapayuri/aframe-vr-kit@v0.4.0/vr-kit.js"></script>
 
 <a-scene>
   <a-sky color="lightblue"></a-sky>
@@ -430,15 +430,14 @@ if (y === null) return;
 
 ## 共有空間への接続
 
-`vr-shared.js`はブラウザ側だけの機能です。使用する際は、対応したNode.js・Socket.IOサーバーを別途用意します。このリポジトリだけで共有サーバーは起動できません。
+共有用の`vrConnect`も`vr-kit.js`に含まれます。使用する際は、対応したNode.js・Socket.IOサーバーを別途用意します。サーバー用のvr-kit-server.jsはブラウザ用とは別です。このリポジトリだけで共有サーバーは起動できません。
 
-対応サーバーからHTMLを配信する場合の読み込み順です。`/socket.io/socket.io.js`はそのサーバーが配信します。
+対応サーバーからHTMLを配信する場合の読み込み順です。A-FrameとSocket.IOクライアントもjsDelivrから読み込みます。Socket.IOはサーバー側の版に揃えてください。
 
 ```html
-<script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
-<script src="/socket.io/socket.io.js"></script>
-<script src="https://cdn.jsdelivr.net/gh/projapayuri/aframe-vr-kit@v0.3.5/vr-kit.js"></script>
-<script src="https://cdn.jsdelivr.net/gh/projapayuri/aframe-vr-kit@v0.3.5/vr-shared.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/aframe@1.6.0/dist/aframe-master.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/socket.io-client@4.8.4/dist/socket.io.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/projapayuri/aframe-vr-kit@v0.4.0/vr-kit.js"></script>
 ```
 
 ```javascript
@@ -467,8 +466,14 @@ const socket = vrConnect(playerAvatar, { room: "main" });
 
 ## バージョンと確認範囲
 
-ブラウザのConsoleで`VR_KIT_VERSION`を読むと`0.3.5`を確認できます。授業では`@v0.3.5`のように特定のリリースを指定したURLで読み込んでください。更新時は新しいバージョンを用意し、公開済みのタグは変更しません。
+ブラウザのConsoleで`VR_KIT_VERSION`を読むと`0.4.0`を確認できます。授業では`@v0.4.0`のように特定のリリースを指定したURLを使ってください。更新時は新しいバージョンを用意し、公開済みのタグは変更しません。
 
 別管理のローカル開発環境で、Chromeによる操作・モデル切り替え・距離判定・設定変更・リセット・一人用取得・共有を検証しています。テストコードや画像はこのリポジトリには含めません。solidでの停止、後退、回り込み、衝突中のWalk/IdleもChromeで確認しています。20接続シミュレーションは20台実機の検証とは別です。学校LAN・複数PC・VRヘッドセットは未確認です。
 
 このライブラリ本体の公開ライセンスは未設定です。
+
+## v0.3.5からの移行
+
+vr-kit.jsをv0.4.0へ変更し、vr-shared.jsのscript行を削除します。`vrConnect(avatar)`、返されるsocketと既存のイベント名は変わりません。旧HTMLに同じ版のvr-shared.jsの行が残っていても、互換ファイルは機能を二重登録せず、接続も増やしません。旧版vr-shared.jsとの混在は避けてください。
+
+独自イベントは既存の`socket.emit("lesson:message", data)`と`socket.on("lesson:message", receiveMessage)`で送受信できます。サーバー側に受信・配信処理を追加し、チャットや作品ごとのルールはHTMLとserver.jsに書きます。vr-kitを更新する必要はありません。
