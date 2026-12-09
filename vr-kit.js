@@ -1,8 +1,8 @@
-/* vr-kit 0.4.0：A-Frameの後に読み込む。 */
+/* vr-kit 0.5.0：A-Frameの後に読み込む。 */
 if (typeof AFRAME === 'undefined') {
   throw new Error('[vr-kit] A-Frameが見つかりません。aframe.min.jsをvr-kit.jsより先に読み込んでください。');
 }
-const VR_KIT_VERSION = '0.4.0';
+const VR_KIT_VERSION = '0.5.0';
 
 /* 2つのA-Frame要素の位置が、指定距離以内ならtrueを返す（単位：m）。 */
 function isNear(first, second, distance = 2) {
@@ -16,6 +16,90 @@ function isNear(first, second, distance = 2) {
   const secondPosition = second.object3D.getWorldPosition(new THREE.Vector3());
   const actualDistance = firstPosition.distanceTo(secondPosition);
   return Number.isFinite(actualDistance) && actualDistance <= distance;
+}
+
+/* 触れ始めたら callback(item) を1回呼ぶ。反応や通信は呼び出し側に書く。 */
+function onTouch(avatar, item, callback) {
+  if (!avatar?.object3D || !item?.object3D || typeof callback !== 'function') {
+    throw new Error('[vr-kit] onTouch(avatar, item, 関数名) の形で指定してください。');
+  }
+  const touchScene = avatar.sceneEl || avatar.closest('a-scene');
+  if (avatar === item || touchScene !== (item.sceneEl || item.closest('a-scene'))) {
+    throw new Error('[vr-kit] onTouchには同じシーンの別々の要素を指定してください。');
+  }
+  const world = getVRWorld(touchScene);
+  world.register(item);
+  const bounds = new THREE.Box3();
+  const avatarBounds = new THREE.Box3();
+  let touching = false, stopped = false, timer = null;
+
+  function visible(object) {
+    for (let parent = object; parent; parent = parent.parent) {
+      if (!parent.visible) return false;
+    }
+    return true;
+  }
+  function checkTouch() {
+    if (!avatar.isConnected || !item.isConnected) { stopTouch(); return; }
+    if (world.shared && !world.ready) { touching = false; return; }
+    const controls = avatar.components?.avatar?.controls;
+    const mesh = item.getObject3D('mesh');
+    const avatarMesh = avatar.getObject3D('mesh');
+    if (!avatar.sceneEl?.hasLoaded || avatar.sceneEl !== item.sceneEl || !controls || !mesh || !avatarMesh ||
+        !avatar.isPlaying || !item.isPlaying ||
+        !visible(avatar.object3D) || !visible(item.object3D) || !visible(mesh) ||
+        item.components.ground?.ready === false) {
+      touching = false;
+      return;
+    }
+    const pose = getPosition(avatar);
+    if (!pose) { touching = false; return; }
+    // 原点までの距離ではなく、箱やGLBの実際の大きさで調べる。
+    item.object3D.updateWorldMatrix(true, true);
+    avatar.object3D.updateWorldMatrix(true, true);
+    bounds.setFromObject(mesh);
+    avatarBounds.setFromObject(avatarMesh);
+    if (bounds.isEmpty() || avatarBounds.isEmpty()) { touching = false; return; }
+    const radius = controls.player.components['vr-solid-controls']?.data.radius ?? 0.35;
+    const height = Math.max(0.2, avatarBounds.max.y - avatarBounds.min.y);
+    // solidで止まった位置でも触れられる。離れる判定には少し余裕を持たせる。
+    const padding = touching ? 0.18 : 0.08;
+    const reach = radius + padding;
+    const collider = item.components.solid?.data.enabled ? item.components.solid.getCollider() : null;
+    let horizontal;
+    if (collider && Number.isFinite(collider.radius)) {
+      horizontal = Math.hypot(pose.x - collider.x, pose.z - collider.z) <= collider.radius + reach;
+    } else {
+      const minX = collider?.minX ?? bounds.min.x, maxX = collider?.maxX ?? bounds.max.x;
+      const minZ = collider?.minZ ?? bounds.min.z, maxZ = collider?.maxZ ?? bounds.max.z;
+      horizontal = pose.x >= minX - reach && pose.x <= maxX + reach &&
+        pose.z >= minZ - reach && pose.z <= maxZ + reach;
+    }
+    const contact = horizontal && pose.y + height >= bounds.min.y - padding &&
+      pose.y <= bounds.max.y + padding;
+    const started = contact && !touching;
+    touching = contact;
+    if (started) callback(item);
+  }
+  function pauseTouch() {
+    if (timer !== null) clearInterval(timer);
+    timer = null;
+    touching = false;
+  }
+  function resumeTouch() {
+    if (!stopped && timer === null) timer = setInterval(checkTouch, 100);
+  }
+  function stopTouch() {
+    if (stopped) return;
+    stopped = true;
+    pauseTouch();
+    window.removeEventListener('pagehide', pauseTouch);
+    window.removeEventListener('pageshow', resumeTouch);
+  }
+  window.addEventListener('pagehide', pauseTouch);
+  window.addEventListener('pageshow', resumeTouch);
+  resumeTouch();
+  return stopTouch;
 }
 
 /* 指定した地形のX/Zにある表面の高さ（ワールドY）。着地できる面がなければnull。 */
@@ -228,6 +312,18 @@ function resetAvatar(element) {
 })();
 
 /* 配布済みライブラリ：入退室と同期。学生の通信とは vr: イベントで分ける。 */
+// 足元のワールド座標と向き。読み込み前は null を返す。
+function getPosition(avatar) {
+  const position = avatar?.components?.avatar?.controls?.getPose() ?? null;
+  // 水平な床で生じる微小な計算誤差を0に揃え、HUDの「-0.00」を防ぐ。
+  if (position) {
+    for (const axis of ['x', 'y', 'z']) {
+      if (Math.abs(position[axis]) < 1e-8) position[axis] = 0;
+    }
+  }
+  return position;
+}
+
 function vrKit(options) {
   const scene = document.querySelector(options.scene);
   const camera = document.querySelector(options.camera);
@@ -242,6 +338,7 @@ function vrKit(options) {
     return typeof name === 'string' && Object.hasOwn(models, name);
   }
   let selected = options.avatar || Object.keys(models)[0];
+  let displayName = options.name || 'ゲスト';
   if (!hasModel(selected)) throw new Error('未登録のアバター');
   const socket = options.socket || io({ autoConnect: false });
   const listeners = new Map();
@@ -298,7 +395,7 @@ function vrKit(options) {
       if (!ids.has(id)) { el.remove(); others.delete(id); emit('player-left', { id: id }); }
     });
     players.forEach(function renderPlayer(player) {
-      if (player.id === socket.id) return; // 自分のモデルで視界をふさがない
+      if (player.id === socket.id || options.showOthers === false) return; // 数値の受信練習では相手のモデルを出さない
       let root = others.get(player.id);
       const isNew = !root;
       if (!root) {
@@ -306,6 +403,8 @@ function vrKit(options) {
         root.id = 'vr-remote-' + socket.id + '-' + player.id;
         root.classList.add('remote-avatar');
         root.dataset.playerId = player.id;
+        // 授業用では、受信した座標を反映するまで相手を表示しない。
+        root.setAttribute('visible', options.deferOthers !== true);
         scene.appendChild(root);
         others.set(player.id, root);
         if (AFRAME.components['vr-avatar-smooth']) root.setAttribute('vr-avatar-smooth', '');
@@ -315,11 +414,18 @@ function vrKit(options) {
         createModel(root, name);
         root.dataset.avatar = player.avatar;
       }
-      applyPose(root, player);
+      root.dataset.name = player.name || 'ゲスト';
+      const appearance = models[hasModel(player.avatar) ? player.avatar : selected];
+      if (options.showNames !== false && options.autoReceiveNames !== false) {
+        root.setAttribute('vr-name-tag', { value: root.dataset.name, height: appearance.labelHeight ?? 1.8 });
+      }
+      // 入室時は現在位置を揃える。以後の移動は受信側の教材コードで反映できる。
+      if (isNew || options.autoReceivePosition !== false) applyPose(root, player);
       if (isNew) emit('player-joined', player);
     });
     count = players.length;
     emit('count', count);
+    emit('names', players.map(player => ({ id: player.id, name: player.name || 'ゲスト' })));
   }
   function currentPose() {
     if (options.getPose) return options.getPose();
@@ -336,11 +442,31 @@ function vrKit(options) {
   }
   function join() {
     if (localAvatar) localAvatar.dataset.playerId = socket.id;
-    if (!destroyed) socket.emit('vr:join', { room: roomName, avatar: selected, pose: currentPose() });
+    if (!destroyed) socket.emit('vr:join', { room: roomName, avatar: selected, name: displayName, pose: currentPose() });
   }
   function receivePose(pose) {
+    if (options.autoReceivePosition !== false) updatePosition(pose);
+    emit('position', pose);
+  }
+  function updatePosition(pose) {
     const el = others.get(pose.id);
-    if (el) { applyPose(el, pose); emit('player-moved', pose); }
+    if (el) {
+      applyPose(el, pose);
+      el.setAttribute('visible', true);
+      emit('player-moved', pose);
+    }
+  }
+  function updateName(data) {
+    if (!data || typeof data.name !== 'string') return;
+    const own = data.id === socket.id;
+    const root = own ? player : others.get(data.id);
+    if (!root) return;
+    root.dataset.name = data.name;
+    if (own) displayName = data.name;
+    const appearance = models[own ? selected : root.dataset.avatar];
+    if (options.showNames !== false) {
+      root.setAttribute('vr-name-tag', { value: data.name, height: appearance?.labelHeight ?? 1.8 });
+    }
   }
   function disconnected() {
     if (localAvatar) delete localAvatar.dataset.playerId;
@@ -349,11 +475,15 @@ function vrKit(options) {
     count = 0;
     emit('count', 0);
   }
-  function sendPose() {
-    if (destroyed || !socket.connected || !joined || !scene.hasLoaded) return;
+  function sendPosition(position) {
+    if (destroyed || !socket.connected || !joined || !scene.hasLoaded) return false;
+    if (!position || !['x', 'y', 'z', 'yaw'].every(key =>
+      typeof position[key] === 'number' && Number.isFinite(position[key]) && Math.abs(position[key]) <= 10000)) return false;
     // 古い位置を再接続後にまとめて再送しない。
-    socket.volatile.emit('vr:pose', currentPose());
+    socket.volatile.emit('vr:pose', { x: position.x, y: position.y, z: position.z, yaw: position.yaw });
+    return true;
   }
+  function sendPose() { sendPosition(currentPose()); }
   function begin() { if (!destroyed) socket.connect(); }
   function pageHidden() { socket.disconnect(); }
   function pageShown(event) {
@@ -375,6 +505,13 @@ function vrKit(options) {
       localAvatar.dataset.avatar = name;
     }
     if (socket.connected) socket.emit('vr:avatar', name);
+  }
+  function setProfile(profile) {
+    if (destroyed) throw new Error('destroy 後のライブラリは使えません');
+    if (!hasModel(profile.avatar)) throw new Error('未登録のアバター');
+    selected = profile.avatar;
+    displayName = profile.name;
+    if (socket.connected) socket.emit('vr:profile', { name: displayName, avatar: selected });
   }
   function destroy() {
     if (destroyed) return;
@@ -399,14 +536,15 @@ function vrKit(options) {
   socket.on('disconnect', disconnected);
   window.addEventListener('pagehide', pageHidden);
   window.addEventListener('pageshow', pageShown);
-  const timer = setInterval(sendPose, 100);
+  const timer = options.autoSendPosition === false ? null : setInterval(sendPose, 100);
   if (localAvatar) {
     createModel(localAvatar, selected);
     localAvatar.dataset.avatar = selected;
   }
   if (scene.hasLoaded) beginTimer = setTimeout(begin, 0);
   else scene.addEventListener('loaded', begin, { once: true });
-  return { socket: socket, on: on, setAvatar: setAvatar, destroy: destroy };
+  return { socket: socket, on: on, setAvatar: setAvatar, setProfile: setProfile,
+    sendPosition: sendPosition, updatePosition: updatePosition, updateName: updateName, destroy: destroy };
 }
 
 /* 移動に応じた再生と、指定したクリップの再生。追加の補助JSは不要。 */
@@ -540,6 +678,13 @@ AFRAME.registerComponent('avatar-motion', {
     if (!action) return;
     this.el.dataset.animationFinished = 'true';
     this.el.emit('vr-animation-finished', { clip: action.getClip().name, state: this.lastState, clamped: action.clampWhenFinished }, true);
+    // 操作キャラクターの一時的な動作は、実際の再生終了で歩行・待機に戻す。
+    // clampWhenFinished=trueの死亡・開封や、終了イベントで切り替えた動作は保つ。
+    if (action === this.actions.clip && this.data.loop === 'once' && !this.data.clampWhenFinished &&
+        this.data.target && (this.el.hasAttribute('avatar') || this.data.target.hasAttribute('vr-solid-controls')) &&
+        (this.data.walk || this.data.idle)) {
+      this.el.setAttribute('avatar-motion', { clip: '', loop: 'repeat' });
+    }
   },
   tick: function tick(time, delta) {
     if (!delta) return;
@@ -878,6 +1023,8 @@ AFRAME.registerComponent('vr-ground-controls', {
   },
   resolve: function resolve(from, to) {
     if (!this.collect()) { this.warnedStart = false; return false; }
+    // GLBの読み込み待ちは配置ミスではない。地面ができるまで静かに待つ。
+    if (!this.meshes.length) { this.warnedStart = false; to.copy(from); return true; }
     this.alignGround();
     this.safe.copy(from);
     const height = this.floorHeight(from.x, from.y, from.z);
@@ -1561,6 +1708,8 @@ AFRAME.registerComponent('vr-stop-controls', {
       this.start = this.start.bind(this);
       const scene = this.el.sceneEl;
       this.scene = scene;
+      this.nameObserver = new MutationObserver(this.syncNameTag.bind(this));
+      this.nameObserver.observe(this.el, { attributes: true, attributeFilter: ['data-name'] });
       if (scene.hasLoaded) this.start();
       else scene.addEventListener('loaded', this.start, { once: true });
     },
@@ -1592,6 +1741,12 @@ AFRAME.registerComponent('vr-stop-controls', {
         this.controls.setEyeHeight(this.data.eyeHeight);
       }
       if (previous.walk !== this.data.walk || previous.idle !== this.data.idle) this.syncMotion(true);
+    },
+    syncNameTag: function syncNameTag() {
+      if (!this.controls || !this.el.hasAttribute('data-name')) return;
+      const player = this.controls.player;
+      const height = player.getAttribute('vr-name-tag')?.height ?? 1.8;
+      player.setAttribute('vr-name-tag', { value: vrCleanName(this.el.getAttribute('data-name')), height });
     },
     syncMotion: function syncMotion(updateClips = false) {
       const el = this.el;
@@ -1637,6 +1792,7 @@ AFRAME.registerComponent('vr-stop-controls', {
       this.controls = setupThirdPerson(scene, camera, this.data, ++nextId, el);
       scene.vrAvatarOwner = this;
       this.syncMotion();
+      this.syncNameTag();
       el.emit('vr-avatar-ready', {}, false);
     },
     tick: function tick(time, delta) {
@@ -1650,6 +1806,7 @@ AFRAME.registerComponent('vr-stop-controls', {
       this.removed = true;
       const scene = this.scene;
       scene.removeEventListener('loaded', this.start);
+      this.nameObserver?.disconnect();
       this.el.removeEventListener('componentinitialized', this.guardModelLoading);
       if (this.modelLoader?.load === this.guardedModelLoad) this.modelLoader.load = this.originalModelLoad;
       if (this.addedMotion) this.el.removeAttribute('avatar-motion');
@@ -1739,6 +1896,47 @@ AFRAME.registerComponent('vr-stop-controls', {
 })();
 
 /* 共有機能：vrConnectを呼ぶまで通信は開始しない。 */
+/* 1208教材の追加機能：日本語をCanvasへ描き、常にカメラを向く名札にする。 */
+AFRAME.registerComponent('vr-name-tag', {
+  schema: { value: { type: 'string', default: 'ゲスト' }, height: { type: 'number', default: 1.8 } },
+  init: function init() {
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = 1024;
+    this.canvas.height = 96;
+    this.texture = new THREE.CanvasTexture(this.canvas);
+    this.texture.colorSpace = THREE.SRGBColorSpace;
+    this.material = new THREE.SpriteMaterial({ map: this.texture, transparent: true, depthWrite: false });
+    this.sprite = new THREE.Sprite(this.material);
+    this.el.setObject3D('name-tag', this.sprite);
+  },
+  update: function update(previous) {
+    if (previous.value !== this.data.value) {
+      const text = [...this.data.value].slice(0, 20).join('') || 'ゲスト';
+      const context = this.canvas.getContext('2d');
+      context.clearRect(0, 0, 1024, 96);
+      context.font = '600 44px sans-serif';
+      const width = Math.min(1020, Math.ceil(context.measureText(text).width) + 48);
+      context.fillStyle = 'rgba(255, 255, 255, 0.95)';
+      context.beginPath();
+      context.roundRect((1024 - width) / 2, 2, width, 92, 24);
+      context.fill();
+      context.font = '600 44px sans-serif';
+      context.textAlign = 'center';
+      context.textBaseline = 'middle';
+      context.fillStyle = '#203d35';
+      context.fillText(text, this.canvas.width / 2, 49);
+      this.texture.needsUpdate = true;
+      this.sprite.scale.set(this.canvas.width / 96 * 0.3, 0.3, 1);
+    }
+    this.sprite.position.set(0, this.data.height, 0);
+  },
+  remove: function remove() {
+    this.el.removeObject3D('name-tag');
+    this.material.dispose();
+    this.texture.dispose();
+  }
+});
+
 /* 配布済み：位置・向きを滑らかに表示する。 */
 AFRAME.registerComponent('vr-avatar-smooth', {
   dependencies: ['position', 'rotation'],
@@ -1808,17 +2006,35 @@ AFRAME.registerComponent('vr-avatar-smooth', {
 
 /* 配布済み：27回目のアバターを共有空間へ接続する。
    学生には1人分の参加・退室・座標イベントだけを渡す。 */
+function vrModelURL(source) {
+  if (typeof source !== 'string' || !source) return null;
+  if (source.startsWith('#')) source = document.getElementById(source.slice(1))?.getAttribute('src');
+  if (!source) return null;
+  try { return new URL(source, document.baseURI); }
+  catch (_) { return null; }
+}
+function vrModelKey(source) {
+  const url = vrModelURL(source);
+  if (!url) return '';
+  let pathname = url.pathname;
+  try { pathname = decodeURIComponent(pathname); } catch (_) { /* 不正なエスケープはそのまま比較する */ }
+  return url.origin + pathname.normalize('NFC');
+}
 function vrConnect(avatar, options = {}) {
+  // 公開済みの自動同期を既定に保つ。送受信をHTMLで練習する場合はmanual: true。
+  options = { manual: false, ...options };
   // 一人用ではSocket.IOは不要。共有を始める時だけ依存を確認する。
   if (typeof io !== 'function') {
     throw new Error('[vr-kit] 共有する場合は、Socket.IOクライアントを先に読み込んでください。一人で使う場合はvrConnectを呼ぶ必要はありません。');
   }
   const nativeSocket = io({ autoConnect: false });
-  const localEvents = new Set(['player-joined', 'player-left', 'player-moved', 'count', 'model-error', 'items-ready', 'item-taken', 'score']);
+  const localEvents = new Set(['player-joined', 'player-left', 'player-moved', 'count', 'model-error', 'items-ready', 'item-taken', 'score', 'profile']);
   const listeners = new Map();
   const lastNotification = new Map();
   let app = null, destroyed = false, count = 0;
   let readyListener, controls;
+  let models = null, appliedAvatar = null, confirmedProfile = null;
+  let requestedProfile = { name: vrCleanName(options.name ?? 'ゲスト'), avatar: null };
   let itemsReady = false, itemSnapshot = null, score = 0;
   const itemStates = new Map();
   const pendingItems = new Map();
@@ -1827,7 +2043,9 @@ function vrConnect(avatar, options = {}) {
     get id() { return nativeSocket.id; },
     get connected() { return nativeSocket.connected; },
     get io() { return nativeSocket.io; },
-    on: on, off: off, emit: emit, disconnect: disconnect, connect: connect, destroy: destroy
+    on: on, off: off, emit: emit, disconnect: disconnect, connect: connect, destroy: destroy,
+    setProfile: setProfile, sendPosition: sendPosition,
+    updatePosition: updatePosition, updateName: updateName, updateItem: updateSharedItem
   };
 
   function notify(name, data) {
@@ -1840,6 +2058,7 @@ function vrConnect(avatar, options = {}) {
       if (name === 'count') listener(count);
       if (name === 'score') listener(score);
       if (name === 'items-ready' && itemsReady) listener(itemSnapshot);
+      if (name === 'profile' && confirmedProfile) listener({ ...confirmedProfile });
     } else nativeSocket.on(name, listener);
     return socket;
   }
@@ -1848,10 +2067,53 @@ function vrConnect(avatar, options = {}) {
     else nativeSocket.off(name, listener);
     return socket;
   }
-  function emit(name, data) {
-    if (name === 'take-item') requestItem(data);
-    else nativeSocket.emit(name, data);
+  // 自動共有デモの旧API。授業用（manual）は下の本物のSocketを返す。
+  function emit(name, data, ...args) {
+    if (name === 'take-item') requestItem(typeof data === 'string' ? data : data?.id);
+    else nativeSocket.emit(name, data, ...args);
     return socket;
+  }
+  function sendPosition(position) {
+    return app ? app.sendPosition(position) : false;
+  }
+  function updatePosition(data) { if (app && data) app.updatePosition(data); }
+  function updateName(data) { if (app) app.updateName(data); }
+  function updateSharedItem(data) {
+    const item = itemStates.get(data?.id);
+    if (item) updateItem(item);
+  }
+  function setProfile(profile) {
+    if (destroyed) throw new Error('destroy 後のライブラリは使えません');
+    if (!profile || typeof profile.name !== 'string' || typeof profile.avatar !== 'string') {
+      throw new Error('name と avatar を文字列で指定してください');
+    }
+    if (models && !Object.hasOwn(models, profile.avatar)) throw new Error('未登録のアバター');
+    requestedProfile = {
+      name: [...profile.name.replace(/[\u0000-\u001f\u007f]/g, '').trim()].slice(0, 20).join('') || 'ゲスト',
+      avatar: profile.avatar
+    };
+    // 読み込み前・再接続待ちの変更も、次の参加時に反映する。
+    if (app) app.setProfile(requestedProfile);
+    return socket;
+  }
+  function receiveProfiles(players) {
+    const own = players.find(player => player.id === nativeSocket.id);
+    if (!own || !models || !controls) return;
+    const config = models[own.avatar];
+    if (!config) return;
+    if (appliedAvatar !== own.avatar) {
+      avatar.setAttribute('scale', config.scale);
+      avatar.setAttribute('avatar', { avatarDirection: config.yawOffset, walk: config.walk, idle: config.idle });
+      if (vrModelKey(avatar.getAttribute('gltf-model')) !== vrModelKey(config.src)) avatar.setAttribute('gltf-model', config.src);
+      appliedAvatar = own.avatar;
+    }
+    if (options.showNames !== false && options.manual !== true && options.autoReceiveNames !== false) {
+      controls.player.setAttribute('vr-name-tag', { value: own.name || 'ゲスト', height: config.labelHeight });
+    }
+    if (confirmedProfile?.name !== own.name || confirmedProfile?.avatar !== own.avatar) {
+      confirmedProfile = { name: own.name || 'ゲスト', avatar: own.avatar };
+      notify('profile', { ...confirmedProfile });
+    }
   }
   function requestItem(id) {
     const item = itemStates.get(id);
@@ -1876,7 +2138,11 @@ function vrConnect(avatar, options = {}) {
   function receiveItems(snapshot) {
     pendingItems.clear(); itemStates.clear();
     itemSnapshot = snapshot;
-    for (const item of snapshot.items) { itemStates.set(item.id, item); updateItem(item); }
+    for (const item of snapshot.items) {
+      itemStates.set(item.id, item);
+      // 手動の授業では、アイテムの表示を自動変更しない。
+      if (options.manual !== true) updateItem(item);
+    }
     score = snapshot.count;
     itemsReady = true;
     notify('score', score);
@@ -1888,7 +2154,7 @@ function vrConnect(avatar, options = {}) {
     if (!item || item.takenBy) return;
     item.takenBy = result.playerId;
     pendingItems.delete(result.id);
-    updateItem(item);
+    if (options.manual !== true) updateItem(item);
     if (result.playerId === nativeSocket.id) {
       score = result.count;
       itemSnapshot.count = score;
@@ -1900,7 +2166,8 @@ function vrConnect(avatar, options = {}) {
   function connect() { if (app) nativeSocket.connect(); return socket; }
   function moved(player) {
     const now = performance.now();
-    // 3Dの同期は100msのまま。授業のConsole/HUD通知だけ500ms間隔にする。
+    // 自動共有デモ用のplayer-moved通知だけ500msへ間引く。
+    // 授業用のSocket.IOのonには、この関数を挟まない。
     if (lastNotification.has(player.id) && now - lastNotification.get(player.id) < 500) return;
     lastNotification.set(player.id, now);
     notify('player-moved', player);
@@ -1932,22 +2199,40 @@ function vrConnect(avatar, options = {}) {
       const [avatarControls, catalog] = await Promise.all([waitForAvatar(), readCatalog()]);
       controls = avatarControls;
       if (destroyed) return;
-      let source = avatar.getAttribute('gltf-model');
-      if (source.startsWith('#')) source = document.querySelector(source)?.getAttribute('src');
-      const url = new URL(source, location.href).href;
-      const model = catalog.find(function sameModel(item) { return new URL(item.src, location.href).href === url; });
-      if (!model) throw new Error('GLBをpublic/modelsへ置き、サーバーを再起動してください');
+      const source = avatar.getAttribute('gltf-model');
+      const sourceKey = vrModelKey(source);
+      const model = catalog.find(function sameModel(item) { return vrModelKey(item.src) === sourceKey; });
+      if (!model) throw new Error('アバターのモデルが見つかりません：' + source + '。public内の作品フォルダとHTMLの参照先を確認してください。');
       const settings = avatar.components['avatar'].data;
-      const models = {};
-      models[model.id] = {
-        src: model.src, scale: avatar.getAttribute('scale'), yawOffset: settings.avatarDirection,
+      models = {};
+      for (const entry of catalog) {
+        models[entry.id] = {
+          src: entry.src, scale: entry.scale ?? avatar.getAttribute('scale'),
+          yawOffset: entry.yawOffset ?? settings.avatarDirection,
+          walk: entry.walk ?? settings.walk, idle: entry.idle ?? settings.idle,
+          labelHeight: entry.labelHeight ?? 1.8
+        };
+      }
+      // 元の作品の大きさ・向き・アニメーション指定を名前による既定値で上書きしない。
+      // #asset参照やキャッシュ更新用のクエリも、本人のHTMLではそのまま残す。
+      const modelURL = vrModelURL(source);
+      Object.assign(models[model.id], {
+        src: modelURL.pathname + modelURL.search + modelURL.hash,
+        scale: avatar.getAttribute('scale'), yawOffset: settings.avatarDirection,
         walk: settings.walk, idle: settings.idle
-      };
+      });
+      if (!requestedProfile.avatar || !Object.hasOwn(models, requestedProfile.avatar)) requestedProfile.avatar = model.id;
       if (!scene.id) scene.id = 'shared-scene-' + controls.player.id;
       app = vrKit({
         socket: nativeSocket, scene: '#' + CSS.escape(scene.id), player: '#' + CSS.escape(controls.player.id),
-        camera: 'a-camera, [camera]', room: options.room || 'main', avatar: model.id, models: models,
-        getPose: controls.getPose
+        camera: 'a-camera, [camera]', room: options.room || 'main', avatar: requestedProfile.avatar, name: requestedProfile.name, models: models,
+        getPose: controls.getPose,
+        autoSendPosition: options.manual === true ? false : options.autoSendPosition,
+        autoReceivePosition: options.manual === true ? false : options.autoReceivePosition,
+        autoReceiveNames: options.manual === true ? false : options.autoReceiveNames,
+        showNames: options.showNames,
+        showOthers: options.showOthers,
+        deferOthers: options.manual === true
       });
       app.on('player-joined', joined); app.on('player-left', left); app.on('player-moved', moved);
       app.on('count', counted); app.on('model-error', modelError);
@@ -1963,12 +2248,422 @@ function vrConnect(avatar, options = {}) {
     nativeSocket.off('disconnect', disconnected);
     nativeSocket.off('vr:items', receiveItems);
     nativeSocket.off('vr:item-taken', itemTaken);
+    nativeSocket.off('vr:state', receiveProfiles);
+    controls?.player.removeAttribute('vr-name-tag');
     listeners.clear(); lastNotification.clear(); itemStates.clear(); pendingItems.clear();
   }
   nativeSocket.on('disconnect', disconnected);
   nativeSocket.on('vr:items', receiveItems);
   nativeSocket.on('vr:item-taken', itemTaken);
+  nativeSocket.on('vr:state', receiveProfiles);
   prepare();
+  if (options.manual === true) {
+    // emit/on/off等はSocket.IOの実物。イベント名もデータも変換しない。
+    // 以下は受信した数値を3D表示へ反映するための補助関数だけ。
+    nativeSocket.updatePosition = updatePosition;
+    nativeSocket.updateName = updateName;
+    return nativeSocket;
+  }
   return socket;
 }
 
+
+/* 制作向けAPI：一人用と共有用で、同じ操作を書く。 */
+const vrWorlds = new WeakMap();
+let vrSocketLoader;
+function getVRWorld(scene) {
+  if (!scene) throw new Error('[vr-kit] a-sceneが見つかりません。');
+  if (!vrWorlds.has(scene)) vrWorlds.set(scene, new VRSharedWorld(scene));
+  return vrWorlds.get(scene);
+}
+function vrLoadSocket() {
+  if (typeof io === 'function') return Promise.resolve();
+  if (!vrSocketLoader) vrSocketLoader = new Promise(function load(resolve, reject) {
+    const script = document.createElement('script');
+    script.src = '/socket.io/socket.io.js';
+    script.onload = resolve;
+    script.onerror = function unavailable() { reject(new Error('共有する場合はNode.jsのサーバーを起動して開いてください。')); };
+    document.head.appendChild(script);
+  });
+  return vrSocketLoader;
+}
+function vrCopy(value) { return JSON.parse(JSON.stringify(value)); }
+function vrCleanName(value) {
+  return [...String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim()].slice(0, 20).join('') || 'ゲスト';
+}
+// new Audio / playの書き方を保つ。共有するのは再生の合図だけで、履歴にはしない。
+// 音声タグ全体やHTMLMediaElement.prototypeは変更しない。
+const vrSharedAudio = (function sharedAudio() {
+  const NativeAudio = window.Audio;
+  const records = new Set();
+  function sourceOf(audio) {
+    if (!audio.src) return '';
+    const url = new URL(audio.src, document.baseURI);
+    return url.origin === location.origin ? url.pathname + url.search + url.hash : url.href;
+  }
+  function restorePrime(record) {
+    const saved = record.prime;
+    if (!saved) return;
+    record.prime = null;
+    record.audio.muted = saved.muted;
+    try { record.audio.currentTime = saved.time; } catch (_) { /* 読込前の音声 */ }
+  }
+  function play(record) {
+    ++record.generation;
+    restorePrime(record);
+    const promise = record.nativePlay.call(record.audio);
+    // 元のPromiseを返しつつ、授業のplay()だけのコードで未処理の拒否を出さない。
+    // 操作前に拒否された音を後から勝手に再生することはしない。
+    promise?.then(function enabled() { record.primed = true; }, function blocked() {});
+    return promise;
+  }
+  function prepare(record) {
+    const audio = record.audio;
+    if (record.primed || record.prime || !audio.src || !audio.paused) return;
+    const generation = ++record.generation;
+    record.prime = { muted: audio.muted, time: audio.currentTime };
+    audio.muted = true;
+    function finished(ok) {
+      if (generation !== record.generation) return;
+      audio.pause();
+      restorePrime(record);
+      record.primed = ok;
+    }
+    const promise = record.nativePlay.call(audio);
+    promise?.then(function prepared() { finished(true); }, function blocked() { finished(false); });
+  }
+  function track(audio) {
+    const record = { audio, nativePlay: audio.play, generation: 0, prime: null, primed: false };
+    records.add(record);
+    audio.play = function playAudio() {
+      const promise = play(record);
+      const scene = document.querySelector('a-scene[shared]');
+      const world = scene && vrWorlds.get(scene);
+      const source = sourceOf(audio);
+      if (source && world?.ready && world.network?.connected) {
+        world.network.emit('vr:game-sound', {
+          operation: world.clientId + '_' + (++world.sequence), source,
+          time: audio.currentTime, volume: audio.volume,
+          rate: audio.playbackRate, loop: audio.loop
+        });
+      }
+      return promise;
+    };
+    return audio;
+  }
+  window.Audio = new Proxy(NativeAudio, {
+    construct: function construct(target, args, newTarget) { return track(Reflect.construct(target, args, newTarget)); },
+    apply: function constructWithoutNew(target, receiver, args) { return track(Reflect.apply(target, receiver, args)); }
+  });
+  function prepareAudio(event) {
+    if (!event.isTrusted || !document.querySelector('a-scene[shared]')) return;
+    for (const record of records) prepare(record);
+  }
+  for (const event of ['click', 'keydown', 'touchend']) document.addEventListener(event, prepareAudio, { capture: true, passive: true });
+  return {
+    receive: function receiveSound(world, data) {
+      if (!world.ready || !data || typeof data.operation !== 'string' || typeof data.source !== 'string') return;
+      if (!world.soundEvents) world.soundEvents = new Set();
+      if (world.soundEvents.has(data.operation)) return;
+      world.soundEvents.add(data.operation);
+      if (world.soundEvents.size > 512) world.soundEvents.delete(world.soundEvents.values().next().value);
+      // 各HTMLが宣言した音だけを鳴らす。受信URLから勝手にAudioを生成しない。
+      const record = [...records].find(function sameSource(value) { return sourceOf(value.audio) === data.source; });
+      if (!record) return;
+      const audio = record.audio;
+      ++record.generation;
+      restorePrime(record);
+      if (Number.isFinite(data.time) && data.time >= 0) {
+        try { audio.currentTime = data.time; } catch (_) { /* 読込前の音声 */ }
+      }
+      if (Number.isFinite(data.volume) && data.volume >= 0 && data.volume <= 1) audio.volume = data.volume;
+      if (Number.isFinite(data.rate) && data.rate >= 0.25 && data.rate <= 4) audio.playbackRate = data.rate;
+      if (typeof data.loop === 'boolean') audio.loop = data.loop;
+      play(record); // nativePlayを直接呼ぶので、受信を再送しない。
+    }
+  };
+})();
+function vrMotionProperties(value) {
+  const result = {};
+  for (const key of ['idle', 'walk', 'clip', 'loop']) if (typeof value[key] === 'string') result[key] = value[key];
+  for (const key of ['paused', 'clampWhenFinished']) if (typeof value[key] === 'boolean') result[key] = value[key];
+  return result;
+}
+function vrItemProperties(item) {
+  const result = { visible: item.getAttribute('visible') !== false };
+  const color = item.getAttribute('color') || item.getAttribute('material')?.color;
+  if (typeof color === 'string') result.color = color;
+  for (const key of ['position', 'rotation', 'scale']) {
+    const value = item.getAttribute(key);
+    if (value && ['x', 'y', 'z'].every(axis => Number.isFinite(value[axis]))) {
+      result[key] = { x: value.x, y: value.y, z: value.z };
+    }
+  }
+  const motion = item.getAttribute('avatar-motion');
+  if (motion && typeof motion === 'object') result.motion = vrMotionProperties(motion);
+  return result;
+}
+class VRSharedWorld {
+  constructor(scene) {
+    this.scene = scene;
+    this.items = new Map();
+    this.count = 0;
+    this.shared = scene.hasAttribute('shared');
+    this.ready = !this.shared;
+    this.pending = new Map();
+    this.inFlight = new Set();
+    this.sequence = 0;
+    this.clientId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    this.epoch = null;
+  }
+  register(item) {
+    if (!item?.object3D || (item.sceneEl || item.closest('a-scene')) !== this.scene || !item.id) throw new Error('[vr-kit] 操作するアイテムにはidを付けてください。');
+    if (this.items.has(item.id)) return this.items.get(item.id);
+    const hp = item.hasAttribute('data-hp') ? Number(item.getAttribute('data-hp')) : item.hasAttribute('health') ? Number(item.getAttribute('health')) : null;
+    const properties = vrItemProperties(item);
+    const entry = { item, id: item.id, hp, initialHP: hp, collected: false, properties,
+      initialProperties: vrCopy(properties), motion: null, playing: false };
+    this.items.set(item.id, entry);
+    const world = this;
+    function captureInitial() {
+      if (entry.initialized) return;
+      entry.initialized = true;
+      entry.properties = vrItemProperties(item);
+      entry.initialProperties = vrCopy(entry.properties);
+      entry.hp = item.hasAttribute('data-hp') ? Number(item.getAttribute('data-hp')) : item.hasAttribute('health') ? Number(item.getAttribute('health')) : null;
+      entry.initialHP = entry.hp;
+      entry.localMotion = vrCopy(entry.initialProperties.motion || {});
+      if (entry.hp !== null) item.emit('vr-health-changed', { hp: entry.hp });
+    }
+    if (item.hasLoaded) captureInitial();
+    else item.addEventListener('loaded', captureInitial, { once: true });
+    item.addEventListener('componentchanged', function attributeChanged(event) {
+      if (world.applying || !entry.initialized || event.target !== item || !['position', 'rotation', 'scale', 'visible', 'material'].includes(event.detail.name)) return;
+      const values = vrItemProperties(item), patch = {};
+      for (const key of Object.keys(values)) {
+        if (key === 'motion') continue;
+        if (JSON.stringify(values[key]) !== JSON.stringify(entry.properties[key])) patch[key] = values[key];
+      }
+      if (!Object.keys(patch).length) return;
+      if (world.shared) world.submit(item, 'set', { properties: patch });
+      else Object.assign(entry.properties, patch);
+    });
+    item.addEventListener('vr-animation-finished', function restoreAnimation(event) {
+      if (event.target !== item || !entry.playing) return;
+      entry.playing = false;
+      item.setAttribute('avatar-motion', entry.motion);
+    });
+    // data-hpは、既知のsetAttributeで書いた「増減量」を共有する。
+    // avatar-motionは各参加者の意図を送り、遠くの人のIdleで近い人を打ち消さない。
+    entry.originalSetAttribute = item.setAttribute;
+    item.setAttribute = function familiarAttribute(name, value, propertyValue) {
+      const args = arguments;
+      if (!world.shared || world.applying || !entry.initialized) return entry.originalSetAttribute.apply(item, args);
+      if (name === 'data-hp') {
+        const previous = Number(item.getAttribute('data-hp'));
+        const next = Number(value);
+        if (!Number.isFinite(previous) || !Number.isFinite(next)) return entry.originalSetAttribute.apply(item, args);
+        if (previous !== next) {
+          entry.originalSetAttribute.call(item, name, next);
+          world.submit(item, 'hp-delta', { delta: next - previous });
+        }
+        return;
+      }
+      if (name === 'avatar-motion') {
+        const base = entry.localMotion || entry.initialProperties.motion || {};
+        let next = { ...base };
+        if (args.length === 3 && typeof value === 'string') next[value] = propertyValue;
+        else Object.assign(next, typeof value === 'string' ? AFRAME.utils.styleParser.parse(value) : value);
+        next = vrMotionProperties(next);
+        if (JSON.stringify(next) !== JSON.stringify(base)) {
+          entry.localMotion = next;
+          world.submit(item, 'motion', { motion: next });
+        }
+        return;
+      }
+      return entry.originalSetAttribute.apply(item, args);
+    };
+    function prepareModel() {
+      if (!item.getObject3D('mesh')) return;
+      // 共有の再生状態を適用する前の待機姿勢で外枠を確定する。
+      // 途中参加した人だけ、ジャンプ中の大きな外枠に阻まれることを防ぐ。
+      if (world.shared) item.components.solid?.getCollider();
+      entry.collisionReady = true;
+      if (entry.pendingMotion) {
+        world.applying = true;
+        try { item.setAttribute('avatar-motion', entry.pendingMotion); }
+        finally { world.applying = false; }
+        entry.pendingMotion = null;
+      }
+    }
+    if (item.getObject3D('mesh')) prepareModel();
+    else item.addEventListener('model-loaded', prepareModel, { once: true });
+    if (this.network && this.ready) this.initialize();
+    return entry;
+  }
+  scan() {
+    for (const item of this.scene.querySelectorAll('[id]')) {
+      if (!item.tagName.startsWith('A-') || !item.object3D || item.hasAttribute('avatar') ||
+          item.hasAttribute('camera') || item.closest('.remote-avatar') || item.id.startsWith('vr-') ||
+          item.closest('[avatar]') || ['A-CAMERA', 'A-ASSETS', 'A-SKY', 'A-LIGHT'].includes(item.tagName)) continue;
+      this.register(item);
+    }
+  }
+  initialize() {
+    if (!this.network?.connected) return;
+    this.network.emit('vr:game-init', { items: [...this.items.values()].map(entry => ({
+      id: entry.id, hp: entry.initialHP, properties: entry.initialProperties
+    })) });
+  }
+  async start(room) {
+    if (this.starting) return;
+    this.starting = true;
+    this.shared = true;
+    this.ready = false;
+    this.scene.dataset.sharedStatus = 'connecting';
+    try {
+      await Promise.all([vrLoadSocket(), this.scene.hasLoaded ? Promise.resolve() : new Promise(resolve => this.scene.addEventListener('loaded', resolve, { once: true }))]);
+      const avatar = this.scene.querySelector('[avatar]');
+      if (!avatar) throw new Error('sharedを使うシーンにavatarを置いてください。');
+      this.scan();
+      if (!room) {
+        let hash = 2166136261;
+        let pagePath = location.pathname;
+        try { pagePath = decodeURIComponent(pagePath); } catch (_) { /* URLの表記をそのまま使う */ }
+        if (pagePath.endsWith('/')) pagePath += 'index.html';
+        for (const char of pagePath.normalize('NFC')) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+        room = 'scene_' + (hash >>> 0).toString(36);
+      }
+      this.room = room;
+      const showNames = avatar.hasAttribute('data-name');
+      this.network = vrConnect(avatar, { manual: false, room, showNames,
+        name: showNames ? vrCleanName(avatar.getAttribute('data-name')) : 'ゲスト' });
+      const world = this;
+      function synchronizeName() {
+        if (!showNames || !world.profileAvatar) return;
+        const name = vrCleanName(avatar.getAttribute('data-name'));
+        if (name !== world.profileName) world.network.setProfile({ name, avatar: world.profileAvatar });
+      }
+      this.nameObserver = new MutationObserver(synchronizeName);
+      this.nameObserver.observe(avatar, { attributes: true, attributeFilter: ['data-name'] });
+      this.network.on('profile', function ownProfile(profile) {
+        world.profileAvatar = profile.avatar;
+        world.profileName = profile.name;
+        synchronizeName();
+      });
+      this.network.on('vr:state', function joined(players) {
+        if (players.some(player => player.id === world.network.id) && world.initializedId !== world.network.id) {
+          world.initializedId = world.network.id;
+          world.initialize();
+        }
+      });
+      this.network.on('vr:game-state', function state(data) {
+        if (world.epoch && world.epoch !== data.epoch) world.pending.clear();
+        world.epoch = data.epoch;
+        world.ready = true;
+        world.scene.dataset.sharedStatus = 'ready';
+        for (const value of data.items) {
+          const entry = world.items.get(value.id);
+          if (entry) world.apply(entry, value);
+        }
+        world.setCount(data.count);
+        world.flush();
+      });
+      this.network.on('vr:game-animation', function animation(data) {
+        const entry = world.items.get(data.id);
+        if (entry) world.animate(entry, data.clip);
+      });
+      this.network.on('vr:game-sound', function sound(data) {
+        vrSharedAudio.receive(world, data);
+      });
+      this.network.on('disconnect', function disconnected() {
+        world.ready = false;
+        world.initializedId = null;
+        world.inFlight.clear();
+        for (const entry of world.items.values()) entry.localMotion = null;
+        world.scene.dataset.sharedStatus = 'disconnected';
+        for (const [operation, data] of world.pending) if (data.kind === 'animation') world.pending.delete(operation);
+      });
+    } catch (error) {
+      this.scene.dataset.sharedStatus = 'error';
+      console.error('[vr-kit] ' + error.message);
+    }
+  }
+  apply(entry, state) {
+    entry.collected = state.collected;
+    entry.properties = vrCopy(state.properties);
+    this.applying = true;
+    try {
+      for (const [key, value] of Object.entries(entry.properties)) {
+        if (key === 'motion' && !entry.collisionReady) { entry.pendingMotion = value; continue; }
+        entry.item.setAttribute(key === 'motion' ? 'avatar-motion' : key, value);
+      }
+      if (state.hp !== null) {
+        entry.hp = state.hp;
+        entry.item.setAttribute('data-hp', state.hp);
+      }
+    } finally { this.applying = false; }
+  }
+  setCount(count) {
+    this.count = count;
+    this.scene.emit('vr-collection-changed', { count });
+  }
+  submit(item, kind, values = {}) {
+    const entry = this.register(item);
+    if (!this.shared) {
+      if (kind === 'collect') {
+        if (entry.collected) return false;
+        this.apply(entry, { ...entry, collected: true, properties: { ...entry.properties, visible: false } });
+        this.setCount([...this.items.values()].filter(value => value.collected).length);
+      } else if (kind === 'damage') {
+        this.apply(entry, { ...entry, hp: Math.max(0, entry.hp - values.amount) });
+      } else if (kind === 'animation') this.animate(entry, values.clip);
+      return true;
+    }
+    if (kind === 'animation' && !this.ready) return false;
+    const operation = this.clientId + '_' + (++this.sequence);
+    this.pending.set(operation, { operation, kind, id: item.id, ...values });
+    this.flush();
+    return true;
+  }
+  flush() {
+    if (!this.ready || !this.network?.connected) return;
+    for (const [operation, data] of this.pending) {
+      if (this.inFlight.has(operation)) continue;
+      this.inFlight.add(operation);
+      const world = this;
+      this.network.emit('vr:game-command', data, function confirmed() {
+        world.pending.delete(operation);
+        world.inFlight.delete(operation);
+      });
+    }
+  }
+  animate(entry, clip) {
+    const item = entry.item;
+    if (!item.getObject3D('mesh')) {
+      item.addEventListener('model-loaded', () => this.animate(entry, clip), { once: true });
+      return;
+    }
+    if (!entry.motion) {
+      const motion = item.getAttribute('avatar-motion') || {};
+      entry.motion = { clip: motion.clip || motion.idle || 'Idle', loop: motion.loop || 'repeat' };
+    }
+    entry.playing = true;
+    item.setAttribute('avatar-motion', { clip, loop: 'once' });
+    const motion = item.components['avatar-motion'];
+    if (motion?.actions.clip) {
+      motion.pendingFinished = null;
+      motion.actions.clip.reset().play();
+      item.dataset.animationFinished = 'false';
+    }
+  }
+}
+AFRAME.registerComponent('shared', {
+  schema: { room: { type: 'string', default: '' } },
+  init: function init() { getVRWorld(this.el).start(this.data.room); },
+  remove: function remove() {
+    const world = vrWorlds.get(this.el);
+    world?.nameObserver?.disconnect();
+    world?.network?.destroy();
+  }
+});

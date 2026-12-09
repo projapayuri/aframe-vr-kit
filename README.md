@@ -1,8 +1,8 @@
 # A-Frame VR Kit
 
-Author: **projapa** · Version: **0.4.0**
+Author: **projapa** · Version: **0.5.0**
 
-v0.4.0をGitHubとjsDelivrで公開しています。vr-sharedの共有機能をvr-kit.jsへ統合しました。授業では下記のバージョン固定URLを使ってください。公開済みv0.3.5以前のタグは変更していません。
+v0.5.0では座標取得のgetPositionと、操作キャラクターの1回アニメーション後の自動復帰を追加しました。授業では下記のバージョン固定URLを使ってください。公開済みv0.4.0以前のタグは変更していません。
 
 A-FrameでGLBアバターの操作・視点・アニメーション・距離判定・すり抜け防止を扱うJavaScriptライブラリです。必要な段階で共有空間への接続を追加できます。A-Frame Gesture Handsとは独立しています。
 
@@ -26,7 +26,7 @@ A-Frameを先に読み込み、その後にvr-kit.jsを読み込みます。
 
 ```html
 <script src="https://cdn.jsdelivr.net/npm/aframe@1.6.0/dist/aframe-master.min.js"></script>
-<script src="https://cdn.jsdelivr.net/gh/projapayuri/aframe-vr-kit@v0.4.0/vr-kit.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/projapayuri/aframe-vr-kit@v0.5.0/vr-kit.js"></script>
 ```
 
 一人でも共有でも、ブラウザ用ライブラリは`vr-kit.js`の1本です。一人用ではSocket.IOなしで動きます。共有する場合だけSocket.IOクライアントを読み込み、`vrConnect(avatar)`を呼びます。呼び出すまで共有用の通信やモデル一覧の取得は行いません。
@@ -37,7 +37,7 @@ A-Frame 1.6.0を先に読み込みます。以下は、ライブラリをCDNか�
 
 ```html
 <script src="https://cdn.jsdelivr.net/npm/aframe@1.6.0/dist/aframe-master.min.js"></script>
-<script src="https://cdn.jsdelivr.net/gh/projapayuri/aframe-vr-kit@v0.4.0/vr-kit.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/projapayuri/aframe-vr-kit@v0.5.0/vr-kit.js"></script>
 
 <a-scene>
   <a-sky color="lightblue"></a-sky>
@@ -170,6 +170,19 @@ GLB読み込み完了時に、Consoleへファイルのパスとアニメーシ�
 
 `avatar-motion`も引き続き使えます。配置した動物などには`avatar-motion="target: #deer; idle: Idle"`と指定できます。操作対象の`avatar`に設定したwalk・idleを変更した場合は、その要素の`avatar-motion`にも反映します。既存の授業コードで直接`avatar-motion`を変更する方法も維持しています。
 
+## アバターの座標を取得する（0.5.0）
+
+`getPosition(avatar)`は操作アバターの足元のワールド座標と向き`{ x, y, z, yaw }`を返します。初期化前は`null`です。groundのNPCなど、avatar属性のない要素には使用しません。
+
+```javascript
+function showPosition() {
+  const position = getPosition(playerAvatar);
+  if (position === null) return;
+  console.log(position.x, position.y, position.z);
+}
+setInterval(showPosition, 100);
+```
+
 ## 距離による判定
 
 ```javascript
@@ -230,6 +243,17 @@ clipを空文字にすると、従来のwalk/idle自動切り替えへ戻れま�
 再生終了時に`vr-animation-finished`イベントを1回通知します。`event.detail`のclip/state/clampedを読み、終了後の処理に使えます。通知時には最終フレームの姿勢が反映されています。ループ再生・途中でのクリップ変更では終了通知を出しません。モデルの読込・クリップ名の不備は、これまでと同様にConsoleへ案内します。
 
 通常の移動モデルは設定を追加しなければ、従来どおりwalk/idleを繰り返します。新機能でNPCの位置・向き・衝突・死亡状態を自動で同期することはありません。
+
+### 操作キャラクターのパンチを一度だけ再生する（0.5.0）
+
+`avatar`で操作するキャラクターでは、`loop: once`と`clampWhenFinished: false`を指定すると、実際の再生終了後に通常のwalk/idleへ自動で戻ります。復帰用のタイマーは不要です。通常のwalk/idleが設定されたtargetを持つ場合に適用されます。
+
+```javascript
+playerAvatar.setAttribute("avatar-motion",
+  "clip: Robot_Punch; loop: once; clampWhenFinished: false;");
+```
+
+死亡や開封後の姿勢を残す場合は、引き続き`clampWhenFinished: true`を使います。通常のNPCの1回再生を無条件でIdleへ戻す変更ではありません。
 
 ## solidですり抜けを防ぐ（0.3.0）
 
@@ -437,7 +461,7 @@ if (y === null) return;
 ```html
 <script src="https://cdn.jsdelivr.net/npm/aframe@1.6.0/dist/aframe-master.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/socket.io-client@4.8.4/dist/socket.io.min.js"></script>
-<script src="https://cdn.jsdelivr.net/gh/projapayuri/aframe-vr-kit@v0.4.0/vr-kit.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/projapayuri/aframe-vr-kit@v0.5.0/vr-kit.js"></script>
 ```
 
 ```javascript
@@ -445,7 +469,7 @@ const playerAvatar = document.getElementById("playerAvatar");
 const socket = vrConnect(playerAvatar, { room: "main" });
 ```
 
-`vrConnect`は対応サーバーの`/vr-kit/models.json`からモデル一覧を取得し、同じ配信元のSocket.IOへ接続します。サーバー側のモデル一覧と、HTMLで使用するGLBが対応している必要があります。1タブを1接続として扱います。名前やアカウントの登録機能はありません。
+`vrConnect`は対応サーバーの`/vr-kit/models.json`からモデル一覧を取得し、同じ配信元のSocket.IOへ接続します。サーバー側のモデル一覧と、HTMLで使用するGLBが対応している必要があります。1タブを1接続として扱います。ニックネームを扱う場合は接続オプションのnameまたはsocket.setProfileを使います。アカウント登録機能はありません。
 
 | API | 内容 |
 | --- | --- |
@@ -464,9 +488,18 @@ const socket = vrConnect(playerAvatar, { room: "main" });
 
 現在の共有教材は同じモデルと初期設定を各画面で使う構成です。参加者ごとに異なるGLBやクリップ設定を共有中に切り替えて配信する機能は含みません。移動・向き・リセット後の位置は共有します。
 
+## v0.5.0の共有・接触用API
+
+一人用の移動・追跡・攻撃には、この節のAPIやSocket.IOは不要です。
+
+- `vrConnect(avatar)`の既定は従来どおり自動同期です。`{ manual: true }`を指定すると、授業側で`socket.emit`・`socket.on`を書くためのSocket.IOソケットを返します。この場合、HTML側が送受信と表示への反映を担当します。
+- 名前・モデル選択と位置反映の補助を追加しました。手動モードで使うイベント名とデータ形式はサーバー側で定義します。
+- `onTouch(avatar, item, 関数名)`はモデルの実際の大きさから接触し始めたときを検出します。要素は同じシーンに置き、アイテムにはidを付けます。戻り値は監視を終了する関数です。従来の`isNear`は変更していません。
+- `<a-scene shared>`による属性・音の共有も含みます。これは`vr:game-*`プロトコルに対応した別配布のサーバーが必要です。旧サーバーにブラウザ用JSを追加するだけでは利用できません。sharedのない一人用シーンでは自動接続しません。
+
 ## バージョンと確認範囲
 
-ブラウザのConsoleで`VR_KIT_VERSION`を読むと`0.4.0`を確認できます。授業では`@v0.4.0`のように特定のリリースを指定したURLを使ってください。更新時は新しいバージョンを用意し、公開済みのタグは変更しません。
+ブラウザのConsoleで`VR_KIT_VERSION`を読むと`0.5.0`を確認できます。授業では`@v0.5.0`のように特定のリリースを指定したURLを使ってください。更新時は新しいバージョンを用意し、公開済みのタグは変更しません。
 
 別管理のローカル開発環境で、Chromeによる操作・モデル切り替え・距離判定・設定変更・リセット・一人用取得・共有を検証しています。テストコードや画像はこのリポジトリには含めません。solidでの停止、後退、回り込み、衝突中のWalk/IdleもChromeで確認しています。20接続シミュレーションは20台実機の検証とは別です。学校LAN・複数PC・VRヘッドセットは未確認です。
 
@@ -474,6 +507,6 @@ const socket = vrConnect(playerAvatar, { room: "main" });
 
 ## v0.3.5からの移行
 
-vr-kit.jsをv0.4.0へ変更し、vr-shared.jsのscript行を削除します。`vrConnect(avatar)`、返されるsocketと既存のイベント名は変わりません。旧HTMLに同じ版のvr-shared.jsの行が残っていても、互換ファイルは機能を二重登録せず、接続も増やしません。旧版vr-shared.jsとの混在は避けてください。
+vr-kit.jsをv0.5.0へ変更し、vr-shared.jsのscript行を削除します。`vrConnect(avatar)`、返されるsocketと既存のイベント名は変わりません。旧HTMLに同じ版のvr-shared.jsの行が残っていても、互換ファイルは機能を二重登録せず、接続も増やしません。旧版vr-shared.jsとの混在は避けてください。
 
 独自イベントは既存の`socket.emit("lesson:message", data)`と`socket.on("lesson:message", receiveMessage)`で送受信できます。サーバー側に受信・配信処理を追加し、チャットや作品ごとのルールはHTMLとserver.jsに書きます。vr-kitを更新する必要はありません。
